@@ -4,6 +4,8 @@ const TABLES = [
   'CREATE TABLE IF NOT EXISTS slots (room TEXT, who TEXT, data TEXT, t INTEGER, PRIMARY KEY (room, who))',
   'CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, sub TEXT, room TEXT, who TEXT, at TEXT, tz TEXT, last TEXT, kind TEXT, t INTEGER)',
   'CREATE TABLE IF NOT EXISTS conf (k TEXT PRIMARY KEY, v TEXT)',
+  'CREATE TABLE IF NOT EXISTS msgs (id INTEGER PRIMARY KEY AUTOINCREMENT, room TEXT, who TEXT, data TEXT, t INTEGER)',
+  'CREATE INDEX IF NOT EXISTS msgs_room ON msgs (room, id)',
   'CREATE TABLE IF NOT EXISTS nudges (room TEXT, who TEXT, t INTEGER, PRIMARY KEY (room, who))',
 ];
 const ROOM = /^[0-9a-f]{64}$/, WHO = /^[ab]$/, ID = /^[\w-]{22}$/;
@@ -58,11 +60,26 @@ async function api(req, env, ctx, path) {
     }
     if (m === 'DELETE') { await db.prepare('DELETE FROM slots WHERE room=? AND who=?').bind(path[1], path[2]).run(); return json({ ok: true }); }
   }
+  if (path[0] === 'm' && ROOM.test(path[1])) {
+    if (m === 'GET') {
+      const after = Math.max(0, parseInt(new URL(req.url).searchParams.get('after'), 10) || 0);
+      return json({ msgs: (await db.prepare('SELECT id, who, data, t FROM msgs WHERE room=? AND id>? ORDER BY id LIMIT 100').bind(path[1], after).all()).results });
+    }
+    if (!WHO.test(path[2])) return json({ error: 'place' }, 400);
+    if (m === 'POST') {
+      const data = await req.text();
+      if (!/^[\w-]{20,8000}$/.test(data)) return json({ error: 'format' }, 400);
+      const r = await db.prepare('INSERT INTO msgs (room,who,data,t) VALUES (?,?,?,?)').bind(path[1], path[2], data, Date.now()).run();
+      if (r.meta.last_row_id % 50 === 0) await db.prepare('DELETE FROM msgs WHERE room=?1 AND id <= (SELECT id FROM msgs WHERE room=?1 ORDER BY id DESC LIMIT 1 OFFSET 2000)').bind(path[1]).run();
+      return json({ ok: true, id: r.meta.last_row_id });
+    }
+    if (m === 'DELETE') { await db.prepare('DELETE FROM msgs WHERE room=? AND who=?').bind(path[1], path[2]).run(); return json({ ok: true }); }
+  }
   if (path[0] === 'nudge' && m === 'POST' && ROOM.test(path[1]) && WHO.test(path[2])) {
     const now = Date.now(), r = await db.prepare('INSERT INTO nudges VALUES (?1,?2,?3) ON CONFLICT(room,who) DO UPDATE SET t=?3 WHERE nudges.t < ?4').bind(path[1], path[2], now, now - 6e4).run();
     if (r.meta.changes) {
       const { results } = await db.prepare('SELECT id, sub FROM devices WHERE room=? AND who<>? LIMIT 4').bind(path[1], path[2]).all();
-      ctx.waitUntil(Promise.allSettled(results.map(d => notify(db, d, 'pense'))));
+      ctx.waitUntil(Promise.allSettled(results.map(d => notify(db, d, ['message', 'jeu'].includes(path[3]) ? path[3] : 'pense'))));
     }
     return json({ ok: true });
   }
@@ -95,6 +112,6 @@ export default {
     const go = results.map(d => [d, due(d, now)]).filter(x => x[1]).slice(0, 15);
     await Promise.allSettled(go.map(async ([d, day]) => { await db.prepare('UPDATE devices SET last=? WHERE id=?').bind(day, d.id).run(); await notify(db, d, 'rappel'); }));
     // Tout ce qui n'a pas servi depuis six mois est supprimé.
-    if (now.getUTCHours() === 3 && now.getUTCMinutes() < 5) await db.batch(['slots', 'devices', 'nudges'].map(t => db.prepare(`DELETE FROM ${t} WHERE t < ?`).bind(now - 180 * 864e5)));
+    if (now.getUTCHours() === 3 && now.getUTCMinutes() < 5) await db.batch(['slots', 'devices', 'nudges', 'msgs'].map(t => db.prepare(`DELETE FROM ${t} WHERE t < ?`).bind(now - 180 * 864e5)));
   },
 };
