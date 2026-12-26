@@ -79,7 +79,7 @@ async function api(req, env, ctx, path) {
     const now = Date.now(), r = await db.prepare('INSERT INTO nudges VALUES (?1,?2,?3) ON CONFLICT(room,who) DO UPDATE SET t=?3 WHERE nudges.t < ?4').bind(path[1], path[2], now, now - 6e4).run();
     if (r.meta.changes) {
       const { results } = await db.prepare('SELECT id, sub FROM devices WHERE room=? AND who<>? LIMIT 4').bind(path[1], path[2]).all();
-      ctx.waitUntil(Promise.allSettled(results.map(d => notify(db, d, ['message', 'jeu'].includes(path[3]) ? path[3] : 'pense'))));
+      ctx.waitUntil(Promise.allSettled(results.map(d => notify(db, d, ['message', 'jeu', 'surprise'].includes(path[3]) ? path[3] : 'pense'))));
     }
     return json({ ok: true });
   }
