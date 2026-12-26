@@ -6,9 +6,11 @@ const TABLES = [
   'CREATE TABLE IF NOT EXISTS conf (k TEXT PRIMARY KEY, v TEXT)',
   'CREATE TABLE IF NOT EXISTS msgs (id INTEGER PRIMARY KEY AUTOINCREMENT, room TEXT, who TEXT, data TEXT, t INTEGER)',
   'CREATE INDEX IF NOT EXISTS msgs_room ON msgs (room, id)',
+  'CREATE TABLE IF NOT EXISTS pairs (code TEXT PRIMARY KEY, id TEXT, a TEXT, b TEXT, t INTEGER)',
+  'CREATE TABLE IF NOT EXISTS tries (k TEXT PRIMARY KEY, n INTEGER, t INTEGER)',
   'CREATE TABLE IF NOT EXISTS nudges (room TEXT, who TEXT, t INTEGER, PRIMARY KEY (room, who))',
 ];
-const ROOM = /^[0-9a-f]{64}$/, WHO = /^[ab]$/, ID = /^[\w-]{22}$/;
+const ROOM = /^[0-9a-f]{64}$/, WHO = /^[ab]$/, ID = /^[\w-]{22}$/, PUB = /^[\w-]{87}$/, CODE = /^\d{6}$/;
 const PUSH_HOSTS = ['push.apple.com', 'googleapis.com', 'mozilla.com', 'windows.com'];
 let ready;
 const init = db => (ready ??= db.batch(TABLES.map(q => db.prepare(q))).catch(e => { ready = null; throw e; }));
@@ -75,6 +77,36 @@ async function api(req, env, ctx, path) {
     }
     if (m === 'DELETE') { await db.prepare('DELETE FROM msgs WHERE room=? AND who=?').bind(path[1], path[2]).run(); return json({ ok: true }); }
   }
+  // Codes à 6 chiffres : ils ne transportent que des clés publiques, servent une fois et durent 24 h.
+  if (path[0] === 'pair') {
+    const now = Date.now(), old = now - 864e5;
+    if (m === 'POST') {
+      const ip = b64(await crypto.subtle.digest('SHA-256', new TextEncoder().encode((await vapid(db)).pub + (req.headers.get('cf-connecting-ip') || ''))));
+      const n = await db.prepare('INSERT INTO tries VALUES (?1,1,?2) ON CONFLICT(k) DO UPDATE SET n=CASE WHEN t<?3 THEN 1 ELSE n+1 END, t=CASE WHEN t<?3 THEN ?2 ELSE t END RETURNING n').bind(ip, now, now - 6e5).first('n');
+      if (n > 12) return json({ error: 'essais' }, 429);
+      const o = await req.json().catch(() => ({}));
+      if (path[1] === undefined && PUB.test(o?.a)) {
+        await db.prepare('DELETE FROM pairs WHERE t<?').bind(old).run();
+        for (let i = 0; i < 5; i++) {
+          const code = String(crypto.getRandomValues(new Uint32Array(1))[0] % 1e6).padStart(6, '0'), id = b64(crypto.getRandomValues(new Uint8Array(16)));
+          if ((await db.prepare('INSERT OR IGNORE INTO pairs (code,id,a,t) VALUES (?,?,?,?)').bind(code, id, o.a, now).run()).meta.changes) return json({ code, id });
+        }
+        return json({ error: 'code' }, 503);
+      }
+      if (CODE.test(path[1]) && PUB.test(o?.b)) {
+        const a = await db.prepare('UPDATE pairs SET b=? WHERE code=? AND b IS NULL AND t>=? RETURNING a').bind(o.b, path[1], old).first('a');
+        return a ? json({ a }) : json({ error: 'code' }, 404);
+      }
+      return json({ error: 'format' }, 400);
+    }
+    if (CODE.test(path[1]) && ID.test(path[2])) {
+      if (m === 'GET') {
+        const x = await db.prepare('SELECT b FROM pairs WHERE code=? AND id=? AND t>=?').bind(path[1], path[2], old).first();
+        return x ? json({ b: x.b }) : json({ error: 'code' }, 404);
+      }
+      if (m === 'DELETE') { await db.prepare('DELETE FROM pairs WHERE code=? AND id=?').bind(path[1], path[2]).run(); return json({ ok: true }); }
+    }
+  }
   if (path[0] === 'nudge' && m === 'POST' && ROOM.test(path[1]) && WHO.test(path[2])) {
     const now = Date.now(), r = await db.prepare('INSERT INTO nudges VALUES (?1,?2,?3) ON CONFLICT(room,who) DO UPDATE SET t=?3 WHERE nudges.t < ?4').bind(path[1], path[2], now, now - 6e4).run();
     if (r.meta.changes) {
@@ -112,6 +144,6 @@ export default {
     const go = results.map(d => [d, due(d, now)]).filter(x => x[1]).slice(0, 15);
     await Promise.allSettled(go.map(async ([d, day]) => { await db.prepare('UPDATE devices SET last=? WHERE id=?').bind(day, d.id).run(); await notify(db, d, 'rappel'); }));
     // Tout ce qui n'a pas servi depuis six mois est supprimé.
-    if (now.getUTCHours() === 3 && now.getUTCMinutes() < 5) await db.batch(['slots', 'devices', 'nudges', 'msgs'].map(t => db.prepare(`DELETE FROM ${t} WHERE t < ?`).bind(now - 180 * 864e5)));
+    if (now.getUTCHours() === 3 && now.getUTCMinutes() < 5) await db.batch(['slots', 'devices', 'nudges', 'msgs'].map(t => db.prepare(`DELETE FROM ${t} WHERE t < ?`).bind(now - 180 * 864e5)).concat(['pairs', 'tries'].map(t => db.prepare(`DELETE FROM ${t} WHERE t < ?`).bind(now - 864e5))));
   },
 };
